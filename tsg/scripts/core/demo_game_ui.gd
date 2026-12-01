@@ -6,11 +6,15 @@ extends Control
 ## 3. 按 F6 运行即可完整跑通一局 Demo！
 
 var run := RunState.new()
-var current_screen: String = "draft"  ## draft | map | shop | battle | event | victory | gameover
+var current_screen: String = "draft"  ## draft | map | shop | deck_editor | battle | event | victory | gameover
 
 # 开局选卡状态
 var starter_minion_id: String = "minion_ironwall"
 var draft_step: int = 0  ## 0..4（0=选爪牙，1..4=4次3选1）
+
+# 卡组编辑器状态
+var editor_return_screen: String = "map"  ## map | shop
+var editor_filter: String = "all"  ## all | minion_ironwall | minion_counter | minion_support | neutral
 
 # 当前正在进行的节点
 var active_node: Dictionary = {}
@@ -93,8 +97,8 @@ func _add_top_bar(title_text: String) -> void:
 
 	var active_ids := run.get_active_minion_ids()
 	var lbl_stat := Label.new()
-	lbl_stat.text = "牌手HP: %d/%d  |  金币: %d  |  出战爪牙: %d名  |  卡组: %d张  |  遗物: %d" % [
-		run.player_hp, run.player_max_hp, run.gold, active_ids.size(), run.master_deck.size(), run.relics.size()
+	lbl_stat.text = "牌手HP: %d/%d  |  金币: %d  |  出战爪牙: %d名  |  出战卡组: %d张  |  背包: %d张  |  遗物: %d" % [
+		run.player_hp, run.player_max_hp, run.gold, active_ids.size(), run.master_deck.size(), run.card_inventory.size(), run.relics.size()
 	]
 	bar.add_child(lbl_stat)
 
@@ -185,13 +189,35 @@ func _show_map() -> void:
 	for mid in run.minions.keys():
 		var m: Dictionary = run.minions[mid]
 		var cnt := run.get_minion_card_count(mid)
-		var state_txt := "已激活" if cnt >= 4 else "未激活(需4卡)"
-		parts.append("%s[%s·%d卡 | 情感累计:%d/%d | 装备:%d/3]" % [
-			m["name"], state_txt, cnt, m["emotion_total_points"], RunState.EXCLUSIVE_GEAR_THRESHOLD, m["equipments"].size()
+		var inv_cnt := run.get_inventory_minion_card_count(mid)
+		var state_txt := "已出战" if cnt >= RunState.MIN_CARDS_PER_MINION else "未上场(需≥4卡)"
+		parts.append("%s[%s·上场%d/背包%d | 情感:%d/%d | 装备:%d/3]" % [
+			m["name"], state_txt, cnt, inv_cnt, m["emotion_total_points"], RunState.EXCLUSIVE_GEAR_THRESHOLD, m["equipments"].size()
 		])
 	m_bar.text = "队伍状态：" + "   ".join(parts)
 	m_bar.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	main_container.add_child(m_bar)
+
+	var action_row := HBoxContainer.new()
+	action_row.add_theme_constant_override("separation", 12)
+	main_container.add_child(action_row)
+
+	var btn_editor := Button.new()
+	btn_editor.custom_minimum_size = Vector2(360, 48)
+	btn_editor.text = "🃏 卡组编辑器（出战 %d 张 / 背包 %d 张）" % [run.master_deck.size(), run.card_inventory.size()]
+	btn_editor.pressed.connect(func():
+		editor_return_screen = "map"
+		call_deferred("_show_deck_editor")
+	)
+	action_row.add_child(btn_editor)
+
+	if run.last_notice != "":
+		var lbl_notice := Label.new()
+		lbl_notice.text = "提示：" + run.last_notice
+		lbl_notice.add_theme_color_override("font_color", Color(0.55, 0.92, 0.65))
+		lbl_notice.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		lbl_notice.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		action_row.add_child(lbl_notice)
 
 	var scroll := ScrollContainer.new()
 	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -333,9 +359,15 @@ func _show_shop() -> void:
 	vbox.add_theme_constant_override("separation", 12)
 	scroll.add_child(vbox)
 
-	# 1. 无限购买扩展卡包（30金币随机5张）
+	if run.last_notice != "":
+		var lbl_shop_notice := Label.new()
+		lbl_shop_notice.text = "提示：" + run.last_notice
+		lbl_shop_notice.add_theme_color_override("font_color", Color(0.55, 0.92, 0.65))
+		vbox.add_child(lbl_shop_notice)
+
+	# 1. 无限购买扩展卡包（30金币随机5张，统一放入背包）
 	var lbl_pack := Label.new()
-	lbl_pack.text = "【1. 扩展卡包（30 金币 / 无限购买，每次随机获得 5 张卡，凑满 4 张即可激活新爪牙）】"
+	lbl_pack.text = "【1. 扩展卡包（30 金币 / 无限购买，每次随机获得 5 张卡放入背包，在卡组编辑器凑满 ≥4 张即可激活新爪牙）】"
 	vbox.add_child(lbl_pack)
 
 	var pack_row := HBoxContainer.new()
@@ -347,9 +379,11 @@ func _show_shop() -> void:
 		btn_p.text = "购买 [%s] 扩展包 (30G)" % m["name"]
 		btn_p.disabled = run.gold < RunState.BOOSTER_PACK_PRICE
 		btn_p.pressed.connect(func():
+			btn_p.disabled = true
 			run.gold -= RunState.BOOSTER_PACK_PRICE
 			for _i in range(5):
-				run.master_deck.append(RunState.create_card_from_pool(mid, randi() % 4))
+				run.add_card_to_inventory(RunState.create_card_from_pool(mid, randi() % 4))
+			run.last_notice = "已购买 [%s] 扩展包，5 张新卡已放入【背包】（当前背包共 %d 张）！" % [m["name"], run.card_inventory.size()]
 			call_deferred("_show_shop")
 		)
 		pack_row.add_child(btn_p)
@@ -419,49 +453,288 @@ func _show_shop() -> void:
 		)
 		ex_row.add_child(btn_ex)
 
-	# 4. 卖卡回收（50% 回收价）
+	# 4. 卖卡回收（50% 回收价：优先展示背包卡牌，同时支持出售出战卡组中超出4张下限的卡牌）
 	var lbl_sell := Label.new()
-	lbl_sell.text = "【4. 回收卡牌（按 50% 回收换金币，点击即卖出）】"
+	lbl_sell.text = "【4. 回收卡牌（按 50% 回收换金币；背包卡可自由卖出，出战卡需保留每名上场爪牙 ≥4 张）】"
 	vbox.add_child(lbl_sell)
 	var sell_grid := GridContainer.new()
-	sell_grid.columns = 5
+	sell_grid.columns = 4
 	sell_grid.add_theme_constant_override("h_separation", 8)
 	sell_grid.add_theme_constant_override("v_separation", 8)
 	vbox.add_child(sell_grid)
 
-	var active_ids := run.get_active_minion_ids()
-	for i in range(run.master_deck.size()):
-		var c := run.master_deck[i]
-		var btn_s := Button.new()
-		btn_s.text = "卖 %s (+%dG)" % [c.card_name, c.get_sell_price()]
-		var would_break_last_minion := (
-			c.owner_minion_id != ""
-			and active_ids.size() == 1
-			and active_ids[0] == c.owner_minion_id
-			and run.get_minion_card_count(c.owner_minion_id) <= 4
+	for c in run.card_inventory:
+		var btn_inv := Button.new()
+		btn_inv.text = "[背包] 卖 %s (+%dG)" % [c.card_name, c.get_sell_price()]
+		btn_inv.disabled = not c.can_sell
+		btn_inv.pressed.connect(func():
+			btn_inv.disabled = true
+			var card_idx := run.card_inventory.find(c)
+			if card_idx != -1:
+				run.gold += c.get_sell_price()
+				run.card_inventory.remove_at(card_idx)
+				run.last_notice = "已出售背包卡牌 [%s]，获得 %d 金币。" % [c.card_name, c.get_sell_price()]
+			call_deferred("_show_shop")
 		)
-		btn_s.disabled = (not c.can_sell) or run.master_deck.size() <= 4 or would_break_last_minion
+		sell_grid.add_child(btn_inv)
+
+	for c in run.master_deck:
+		var btn_s := Button.new()
+		btn_s.text = "[出战] 卖 %s (+%dG)" % [c.card_name, c.get_sell_price()]
+		btn_s.disabled = not run.can_sell_deck_card(c)
 		btn_s.pressed.connect(func():
 			btn_s.disabled = true
 			var card_idx := run.master_deck.find(c)
-			if card_idx != -1:
+			if card_idx != -1 and run.can_sell_deck_card(c):
 				run.gold += c.get_sell_price()
 				run.master_deck.remove_at(card_idx)
+				run.last_notice = "已出售出战卡牌 [%s]，获得 %d 金币。" % [c.card_name, c.get_sell_price()]
 			call_deferred("_show_shop")
 		)
 		sell_grid.add_child(btn_s)
+
+	var bottom_row := HBoxContainer.new()
+	bottom_row.add_theme_constant_override("separation", 12)
+	main_container.add_child(bottom_row)
+
+	var btn_shop_editor := Button.new()
+	btn_shop_editor.text = "🃏 打开卡组编辑器（出战 %d / 背包 %d）" % [run.master_deck.size(), run.card_inventory.size()]
+	btn_shop_editor.custom_minimum_size = Vector2(360, 50)
+	btn_shop_editor.pressed.connect(func():
+		editor_return_screen = "shop"
+		call_deferred("_show_deck_editor")
+	)
+	bottom_row.add_child(btn_shop_editor)
 
 	var btn_back := Button.new()
 	btn_back.text = "离开商店，返回地图"
 	btn_back.custom_minimum_size = Vector2(220, 50)
 	btn_back.pressed.connect(func(): call_deferred("_show_map"))
-	main_container.add_child(btn_back)
+	bottom_row.add_child(btn_back)
+
+
+# ==============================================================================
+# 界面 3.5：卡组编辑器（出战卡组 <-> 背包；每名上场爪牙至少 4 张专属卡）
+# ==============================================================================
+func _show_deck_editor() -> void:
+	current_screen = "deck_editor"
+	stage_bg.color = Color(0.11, 0.14, 0.19)
+	_clear_main()
+	_add_top_bar("卡组编辑器（每名上场爪牙最少编入 %d 张专属卡 · 新获得卡牌均在背包）" % RunState.MIN_CARDS_PER_MINION)
+
+	# 1. 各爪牙上场达标状态
+	var status_parts: Array[String] = []
+	for mid in run.minions.keys():
+		var m: Dictionary = run.minions[mid]
+		var deck_cnt := run.get_minion_card_count(mid)
+		var inv_cnt := run.get_inventory_minion_card_count(mid)
+		var tag := "未上场"
+		if deck_cnt >= RunState.MIN_CARDS_PER_MINION:
+			tag = "✓已激活出战"
+		elif deck_cnt > 0:
+			tag = "⚠不足%d张" % RunState.MIN_CARDS_PER_MINION
+		status_parts.append("%s：上场 %d 张 [%s]（背包 %d 张）" % [m["name"], deck_cnt, tag, inv_cnt])
+
+	var lbl_status := Label.new()
+	lbl_status.text = " | ".join(status_parts)
+	lbl_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	main_container.add_child(lbl_status)
+
+	# 2. 合法性校验提示
+	var check := run.validate_deck()
+	var is_valid: bool = check["ok"]
+	var lbl_valid := Label.new()
+	if is_valid:
+		var active_arr: Array = check["active"]
+		lbl_valid.text = "✓ 当前出战卡组合法（共 %d 名爪牙出战，总计 %d 张出战卡），点击卡牌可在出战卡组与背包间移动。" % [
+			active_arr.size(), run.master_deck.size()
+		]
+		lbl_valid.add_theme_color_override("font_color", Color(0.50, 0.92, 0.60))
+	else:
+		lbl_valid.text = "✖ " + str(check["reason"])
+		lbl_valid.add_theme_color_override("font_color", Color(1.0, 0.45, 0.45))
+	lbl_valid.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	main_container.add_child(lbl_valid)
+
+	# 3. 筛选条
+	var filter_row := HBoxContainer.new()
+	filter_row.add_theme_constant_override("separation", 8)
+	main_container.add_child(filter_row)
+
+	var filter_opts: Array = [
+		["all", "全部"],
+		["minion_ironwall", "铁壁卫士"],
+		["minion_counter", "反制护卫"],
+		["minion_support", "共鸣辅助"],
+		["neutral", "通用/缴获卡"],
+	]
+	for opt in filter_opts:
+		var f_key: String = opt[0]
+		var f_label: String = opt[1]
+		var btn_f := Button.new()
+		btn_f.text = ("● " + f_label) if editor_filter == f_key else f_label
+		btn_f.disabled = (editor_filter == f_key)
+		btn_f.pressed.connect(func():
+			editor_filter = f_key
+			call_deferred("_show_deck_editor")
+		)
+		filter_row.add_child(btn_f)
+
+	# 4. 左右双栏：左=出战卡组，右=背包
+	var split := HBoxContainer.new()
+	split.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	split.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	split.add_theme_constant_override("separation", 18)
+	main_container.add_child(split)
+
+	# --- 左栏：出战卡组 ---
+	var left_col := VBoxContainer.new()
+	left_col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	left_col.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	left_col.add_theme_constant_override("separation", 8)
+	split.add_child(left_col)
+
+	var lbl_left := Label.new()
+	lbl_left.text = "【出战卡组（%d 张）】点击卡牌 → 移回背包" % run.master_deck.size()
+	lbl_left.add_theme_font_size_override("font_size", 22)
+	left_col.add_child(lbl_left)
+
+	var scroll_deck := ScrollContainer.new()
+	scroll_deck.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scroll_deck.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	left_col.add_child(scroll_deck)
+
+	var deck_list := VBoxContainer.new()
+	deck_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	deck_list.add_theme_constant_override("separation", 6)
+	scroll_deck.add_child(deck_list)
+
+	var shown_deck := 0
+	for c in run.master_deck:
+		if not _card_matches_filter(c, editor_filter):
+			continue
+		shown_deck += 1
+		var btn_d := Button.new()
+		btn_d.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		btn_d.alignment = HORIZONTAL_ALIGNMENT_LEFT
+		btn_d.text = "[%s] %s | 费:%d %s  → 移回背包" % [
+			_get_card_owner_label(c), c.card_name, c.cost, _format_card_desc(c)
+		]
+		btn_d.pressed.connect(func():
+			btn_d.disabled = true
+			run.move_card_to_inventory(c)
+			call_deferred("_show_deck_editor")
+		)
+		deck_list.add_child(btn_d)
+
+	if shown_deck == 0:
+		var empty_d := Label.new()
+		empty_d.text = "（当前筛选下出战卡组为空）"
+		deck_list.add_child(empty_d)
+
+	# --- 右栏：卡牌背包 ---
+	var right_col := VBoxContainer.new()
+	right_col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	right_col.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	right_col.add_theme_constant_override("separation", 8)
+	split.add_child(right_col)
+
+	var lbl_right := Label.new()
+	lbl_right.text = "【卡牌背包（%d 张）】点击卡牌 ← 编入出战" % run.card_inventory.size()
+	lbl_right.add_theme_font_size_override("font_size", 22)
+	right_col.add_child(lbl_right)
+
+	var scroll_inv := ScrollContainer.new()
+	scroll_inv.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scroll_inv.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	right_col.add_child(scroll_inv)
+
+	var inv_list := VBoxContainer.new()
+	inv_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	inv_list.add_theme_constant_override("separation", 6)
+	scroll_inv.add_child(inv_list)
+
+	var shown_inv := 0
+	for c in run.card_inventory:
+		if not _card_matches_filter(c, editor_filter):
+			continue
+		shown_inv += 1
+		var btn_i := Button.new()
+		btn_i.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		btn_i.alignment = HORIZONTAL_ALIGNMENT_LEFT
+		btn_i.text = "← 编入出战  [%s] %s | 费:%d %s" % [
+			_get_card_owner_label(c), c.card_name, c.cost, _format_card_desc(c)
+		]
+		btn_i.pressed.connect(func():
+			btn_i.disabled = true
+			run.move_card_to_deck(c)
+			call_deferred("_show_deck_editor")
+		)
+		inv_list.add_child(btn_i)
+
+	if shown_inv == 0:
+		var empty_i := Label.new()
+		empty_i.text = "（当前筛选下背包为空；战后掉落与商店买包的新卡会自动进入此处）"
+		empty_i.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		inv_list.add_child(empty_i)
+
+	# 5. 底部快捷操作与返回按钮
+	var footer := HBoxContainer.new()
+	footer.add_theme_constant_override("separation", 12)
+	main_container.add_child(footer)
+
+	var incomplete_arr: Array = check["incomplete"]
+	var btn_recall := Button.new()
+	btn_recall.text = "一键撤回不足 %d 张的爪牙卡" % RunState.MIN_CARDS_PER_MINION
+	btn_recall.custom_minimum_size = Vector2(280, 48)
+	btn_recall.disabled = incomplete_arr.is_empty()
+	btn_recall.pressed.connect(func():
+		btn_recall.disabled = true
+		run.recall_incomplete_minions_to_inventory()
+		call_deferred("_show_deck_editor")
+	)
+	footer.add_child(btn_recall)
+
+	var btn_done := Button.new()
+	btn_done.text = "完成编辑，返回商店" if editor_return_screen == "shop" else "完成编辑，返回地图"
+	btn_done.custom_minimum_size = Vector2(260, 48)
+	btn_done.disabled = not is_valid
+	btn_done.pressed.connect(func():
+		run.last_notice = "出战卡组已更新（%d 名爪牙出战，共 %d 张卡）。" % [run.get_active_minion_ids().size(), run.master_deck.size()]
+		if editor_return_screen == "shop":
+			call_deferred("_show_shop")
+		else:
+			call_deferred("_show_map")
+	)
+	footer.add_child(btn_done)
+
+
+func _card_matches_filter(c: CardData, f_key: String) -> bool:
+	if f_key == "all":
+		return true
+	if f_key == "neutral":
+		return c.owner_minion_id == ""
+	return c.owner_minion_id == f_key
+
+
+func _get_card_owner_label(c: CardData) -> String:
+	if c.owner_minion_id == "":
+		return "通用"
+	if run.minions.has(c.owner_minion_id):
+		return run.minions[c.owner_minion_id]["name"]
+	return c.owner_minion_id
 
 
 # ==============================================================================
 # 界面 4：多爪牙战斗（支持 1-3 名已激活爪牙同场 + 怪物单独意图 + 三阶段锁血 Boss）
 # ==============================================================================
 func _start_battle_for_node(node: Dictionary) -> void:
+	var check := run.validate_deck()
+	if not check["ok"]:
+		run.last_notice = str(check["reason"])
+		editor_return_screen = "map"
+		call_deferred("_show_deck_editor")
+		return
 	current_screen = "battle"
 	battle_finished = false
 	battle_logs.clear()
@@ -858,15 +1131,16 @@ func _finish_battle_and_exit() -> void:
 		var emo: EmotionManager = m["emotion"]
 		run.minions[m["id"]]["emotion_total_points"] += emo.total_levels_gained_in_battle
 
-	# 战后掉落：出战爪牙数 * 2 张卡（来自出战爪牙与敌方卡池）
+	# 战后掉落：出战爪牙数 * 2 张卡（统一放入背包，可在卡组编辑器中编入上场）
 	var drop_count := battle_minions.size() * 2
 	for i in range(drop_count):
 		if i % 2 == 0:
 			var m_pick: Dictionary = battle_minions[i % battle_minions.size()]
-			run.master_deck.append(RunState.create_card_from_pool(m_pick["id"], randi() % 4))
+			run.add_card_to_inventory(RunState.create_card_from_pool(m_pick["id"], randi() % 4))
 		else:
-			run.master_deck.append(RunState.create_card_from_pool("", randi() % 2))
+			run.add_card_to_inventory(RunState.create_card_from_pool("", randi() % 2))
 
+	run.last_notice = "战斗胜利！获得 %d 金币，掉落 %d 张新卡已放入【背包】（可在卡组编辑器中编入出战）。" % [base_gold, drop_count]
 	_show_map()
 
 

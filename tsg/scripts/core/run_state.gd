@@ -13,8 +13,14 @@ var gold: int = 60
 
 ## 爪牙字典：minion_id -> Dictionary（含血量、力量、累计情感点、装备列表、专属装备标记）
 var minions: Dictionary = {}
-## 已拥有卡组
+const MIN_CARDS_PER_MINION: int = 4
+
+## 当前出战卡组（战斗时实际带入抽牌堆；每名上场爪牙至少需编入 4 张专属卡）
 var master_deck: Array[CardData] = []
+## 卡牌背包（战后掉落与商店买包获得的卡牌统一放入背包，可在卡组编辑器中自由编入/移出）
+var card_inventory: Array[CardData] = []
+## 最近一次操作提示（如战后入包、商店买包提示）
+var last_notice: String = ""
 ## 已拥有遗物名称列表
 var relics: Array[String] = []
 ## 16 节点多路地图数据（使用通用 Array 避免 Godot 4.5 严格数组字面量赋值报错）
@@ -97,7 +103,7 @@ func _init_16_node_map() -> void:
 	map_nodes.append({"id": "n15", "depth": 7, "name": "★BOSS·深渊演武者", "type": "boss", "enemy_tier": "boss", "unlocked": false, "cleared": false, "npc": "演武者：精彩的演出！", "next": []})
 
 
-## 统计某名爪牙当前拥有的专属卡牌数量（必须 >= 4 张才处于激活可出战状态）
+## 统计某名爪牙当前在【出战卡组】中的专属卡牌数量（必须 >= 4 张才处于激活可出战状态）
 func get_minion_card_count(minion_id: String) -> int:
 	var count := 0
 	for c in master_deck:
@@ -106,13 +112,107 @@ func get_minion_card_count(minion_id: String) -> int:
 	return count
 
 
-## 获取所有已激活（卡数 >= 4）的出战爪牙 ID 列表
+## 统计某名爪牙当前在【背包】中的专属卡牌数量
+func get_inventory_minion_card_count(minion_id: String) -> int:
+	var count := 0
+	for c in card_inventory:
+		if c.owner_minion_id == minion_id:
+			count += 1
+	return count
+
+
+## 获取所有已激活（出战卡组中专属卡数 >= 4）的出战爪牙 ID 列表
 func get_active_minion_ids() -> Array[String]:
 	var active: Array[String] = []
 	for mid in minions.keys():
-		if get_minion_card_count(mid) >= 4:
+		if get_minion_card_count(mid) >= MIN_CARDS_PER_MINION:
 			active.append(mid)
 	return active
+
+
+## 获得新卡牌统一放入背包
+func add_card_to_inventory(card: CardData) -> void:
+	card_inventory.append(card)
+
+
+## 从背包移入出战卡组
+func move_card_to_deck(card: CardData) -> bool:
+	var idx := card_inventory.find(card)
+	if idx == -1:
+		return false
+	card_inventory.remove_at(idx)
+	master_deck.append(card)
+	return true
+
+
+## 从出战卡组移回背包
+func move_card_to_inventory(card: CardData) -> bool:
+	var idx := master_deck.find(card)
+	if idx == -1:
+		return false
+	master_deck.remove_at(idx)
+	card_inventory.append(card)
+	return true
+
+
+## 将所有在出战卡组中不足 4 张的爪牙专属卡一键退回背包
+func recall_incomplete_minions_to_inventory() -> int:
+	var moved := 0
+	for mid in minions.keys():
+		var cnt := get_minion_card_count(mid)
+		if cnt > 0 and cnt < MIN_CARDS_PER_MINION:
+			for i in range(master_deck.size() - 1, -1, -1):
+				if master_deck[i].owner_minion_id == mid:
+					var c := master_deck[i]
+					master_deck.remove_at(i)
+					card_inventory.append(c)
+					moved += 1
+	return moved
+
+
+## 校验当前出战卡组合法性：
+## 1. 至少有 1 名爪牙在出战卡组中拥有 >= 4 张专属卡
+## 2. 任意爪牙在出战卡组中的专属卡数只能为 0（不上场）或 >= 4（达标上场），不能停留在 1~3 张
+func validate_deck() -> Dictionary:
+	var active: Array[String] = []
+	var incomplete: Array[String] = []
+	for mid in minions.keys():
+		var cnt := get_minion_card_count(mid)
+		if cnt >= MIN_CARDS_PER_MINION:
+			active.append(mid)
+		elif cnt > 0:
+			incomplete.append(minions[mid]["name"] + "(%d/%d)" % [cnt, MIN_CARDS_PER_MINION])
+
+	if active.is_empty():
+		return {
+			"ok": false,
+			"reason": "至少需要 1 名爪牙编入 ≥%d 张专属卡才能出战！" % MIN_CARDS_PER_MINION,
+			"incomplete": incomplete,
+			"active": active,
+		}
+	if not incomplete.is_empty():
+		return {
+			"ok": false,
+			"reason": "以下爪牙上场卡不足 %d 张，请补齐或撤回背包：%s" % [MIN_CARDS_PER_MINION, "、".join(incomplete)],
+			"incomplete": incomplete,
+			"active": active,
+		}
+	return {
+		"ok": true,
+		"reason": "",
+		"incomplete": incomplete,
+		"active": active,
+	}
+
+
+## 判断出战卡组中的某张卡是否允许直接出售（不能破坏最后一名激活爪牙的 4 张下限，也不能把已上场爪牙卖成不足 4 张）
+func can_sell_deck_card(card: CardData) -> bool:
+	if not card.can_sell:
+		return false
+	if card.owner_minion_id == "":
+		return true
+	var cnt := get_minion_card_count(card.owner_minion_id)
+	return cnt > MIN_CARDS_PER_MINION
 
 
 ## 判断节点当前是否可进入（规则：任意已解锁节点的相邻节点均可跳转）
